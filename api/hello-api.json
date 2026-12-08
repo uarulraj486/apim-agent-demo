@@ -1,0 +1,20 @@
+{
+  "name": "HelloAPI",
+  "description": "Sample API deployed by apim-agent from GitHub Actions",
+  "context": "/hello",
+  "version": "1.0.0",
+  "policies": ["Unlimited"],
+  "endpointConfig": {
+    "endpoint_type": "http",
+    "production_endpoints": { "url": "http://localhost:8080" },
+    "sandbox_endpoints": { "url": "http://localhost:8080" }
+  },
+  "operations": [
+    {
+      "target": "/greet",
+      "verb": "GET",
+      "authType": "Application & Application User",
+      "throttlingPolicy": "Unlimited"
+    }
+  ]
+}

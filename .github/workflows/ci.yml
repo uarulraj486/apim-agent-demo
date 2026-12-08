@@ -1,0 +1,34 @@
+name: build-and-deploy-api
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    # Self-hosted runner on the machine running API Manager (GitHub cloud runners can't reach localhost).
+    runs-on: self-hosted
+    env:
+      APIM_URL: ${{ vars.APIM_URL || 'https://localhost:9453' }}
+      BACKEND_PORT: '8080'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Test and build
+        run: make test build
+
+      - name: Start backend
+        run: |
+          pkill -f bin/hello-backend || true
+          RUNNER_TRACKING_ID="" PORT=$BACKEND_PORT nohup ./bin/hello-backend > backend.log 2>&1 &
+          for i in 1 2 3 4 5; do curl -sf "http://localhost:$BACKEND_PORT/greet" && break; sleep 1; done
+
+      - name: Create, deploy and publish API
+        env:
+          APIM_USER: ${{ secrets.APIM_USER }}
+          APIM_PASS: ${{ secrets.APIM_PASS }}
+        run: ./bin/apim-agent
