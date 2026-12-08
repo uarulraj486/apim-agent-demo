@@ -3,7 +3,8 @@ name: deploy-env
 # Deploys the API to one environment using env/<environment>.properties.
 # Credentials come from the GitHub Environment's secrets (APIM_USER, APIM_PASS).
 # Optional GitHub Environment variables override the properties file for a
-# one-off change: APIM_URL, BACKEND_URL, ENDPOINT_TIMEOUT_MS.
+# one-off change; the name is the property key upper-cased with dots as
+# underscores, e.g. PRODUCTION_ENDPOINT_URL, SANDBOX_ENDPOINT_TIMEOUT_MS.
 on:
   workflow_call:
     inputs:
@@ -25,8 +26,10 @@ jobs:
       APIM_USER: ${{ secrets.APIM_USER }}
       APIM_PASS: ${{ secrets.APIM_PASS }}
       APIM_URL: ${{ vars.APIM_URL }}
-      BACKEND_URL: ${{ vars.BACKEND_URL }}
-      ENDPOINT_TIMEOUT_MS: ${{ vars.ENDPOINT_TIMEOUT_MS }}
+      PRODUCTION_ENDPOINT_URL: ${{ vars.PRODUCTION_ENDPOINT_URL }}
+      PRODUCTION_ENDPOINT_TIMEOUT_MS: ${{ vars.PRODUCTION_ENDPOINT_TIMEOUT_MS }}
+      SANDBOX_ENDPOINT_URL: ${{ vars.SANDBOX_ENDPOINT_URL }}
+      SANDBOX_ENDPOINT_TIMEOUT_MS: ${{ vars.SANDBOX_ENDPOINT_TIMEOUT_MS }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4

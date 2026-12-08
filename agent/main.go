@@ -1,10 +1,14 @@
 // Command apim-agent creates (or updates), deploys and publishes an API in a
 // WSO2 API Manager through its Publisher REST API.
 //
-// Per-environment settings come from env/<name>.properties (selected with -env
-// or APIM_ENV) and can be overridden by environment variables, so the same API
-// definition is promoted dev -> test -> qa with only host, backend endpoint and
-// endpoint timeout changing.
+// The API definition is a template: values that differ per environment are
+// written as ${key} placeholders (for example ${production.endpoint.url} and
+// ${sandbox.endpoint.url}) and replaced with the values from
+// env/<name>.properties (selected with -env or APIM_ENV). An environment
+// variable named after the key (production.endpoint.url ->
+// PRODUCTION_ENDPOINT_URL) overrides the file. Deployment fails if any
+// placeholder has no value, so the same template is promoted dev -> test -> qa
+// with nothing hard-coded.
 //
 // It detects the product line:
 //   - 4.x  (Publisher v4): create/update -> revision -> deploy-revision -> publish
@@ -25,19 +29,29 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"strconv"
+	"regexp"
+	"sort"
 	"strings"
 )
 
-// envConfig holds the settings from env/<name>.properties. Empty fields fall back to defaults.
-type envConfig struct {
-	ApimURL               string // apim.url
-	GatewayURL            string // gateway.url
-	GatewayEnvironment    string // gateway.environment
-	GatewayVhost          string // gateway.vhost
-	BackendURL            string // backend.url
-	EndpointTimeoutMs     int    // endpoint.timeout.ms
-	EndpointTimeoutAction string // endpoint.timeout.action
+const maxRevs = 5
+
+var httpClient = &http.Client{Transport: &http.Transport{
+	// Local API Manager packs ship a self-signed cert. Set APIM_TLS_VERIFY=true for real certs.
+	TLSClientConfig: &tls.Config{InsecureSkipVerify: os.Getenv("APIM_TLS_VERIFY") != "true"},
+}}
+
+// defaults apply when neither the properties file nor the environment sets a key.
+var defaults = map[string]string{
+	"apim.url":      "https://localhost:9443",
+	"gateway.vhost": "localhost",
+}
+
+func env(k, def string) string {
+	if v := os.Getenv(k); v != "" {
+		return v
+	}
+	return def
 }
 
 // readProperties parses a Java-style .properties file: key=value or key:value
@@ -62,95 +76,61 @@ func readProperties(path string) (map[string]string, error) {
 	return props, nil
 }
 
-const maxRevs = 5
-
-var httpClient = &http.Client{Transport: &http.Transport{
-	// Local API Manager packs ship a self-signed cert. Set APIM_TLS_VERIFY=true for real certs.
-	TLSClientConfig: &tls.Config{InsecureSkipVerify: os.Getenv("APIM_TLS_VERIFY") != "true"},
-}}
-
-func env(k, def string) string {
-	if v := os.Getenv(k); v != "" {
-		return v
-	}
-	return def
+// envKey maps a property key to its overriding environment variable:
+// production.endpoint.url -> PRODUCTION_ENDPOINT_URL.
+func envKey(key string) string {
+	return strings.ToUpper(strings.NewReplacer(".", "_", "-", "_").Replace(key))
 }
 
-// loadConfig reads env/<name>.properties (if an environment is selected) and
-// applies environment-variable overrides on top.
-func loadConfig(name, dir string) envConfig {
-	var c envConfig
+// config resolves property values: environment variable, then properties file, then default.
+type config map[string]string
+
+func loadConfig(name, dir string) config {
+	c := config{}
 	if name != "" {
 		p, err := readProperties(filepath.Join(dir, name+".properties"))
 		if err != nil {
 			log.Fatalf("environment %q: %v", name, err)
 		}
-		c = envConfig{
-			ApimURL:               p["apim.url"],
-			GatewayURL:            p["gateway.url"],
-			GatewayEnvironment:    p["gateway.environment"],
-			GatewayVhost:          p["gateway.vhost"],
-			BackendURL:            p["backend.url"],
-			EndpointTimeoutAction: p["endpoint.timeout.action"],
-		}
-		if v := p["endpoint.timeout.ms"]; v != "" {
-			if c.EndpointTimeoutMs, err = strconv.Atoi(v); err != nil {
-				log.Fatalf("environment %q: endpoint.timeout.ms: %v", name, err)
-			}
-		}
-	}
-	c.ApimURL = strings.TrimRight(env("APIM_URL", c.ApimURL), "/")
-	c.GatewayEnvironment = env("APIM_GATEWAY_ENV", c.GatewayEnvironment)
-	c.GatewayVhost = env("APIM_GATEWAY_VHOST", c.GatewayVhost)
-	c.BackendURL = env("BACKEND_URL", c.BackendURL)
-	c.EndpointTimeoutAction = env("ENDPOINT_TIMEOUT_ACTION", c.EndpointTimeoutAction)
-	if v := os.Getenv("ENDPOINT_TIMEOUT_MS"); v != "" {
-		n, err := strconv.Atoi(v)
-		if err != nil {
-			log.Fatalf("ENDPOINT_TIMEOUT_MS: %v", err)
-		}
-		c.EndpointTimeoutMs = n
-	}
-	if c.ApimURL == "" {
-		c.ApimURL = "https://localhost:9443"
-	}
-	if c.GatewayVhost == "" {
-		c.GatewayVhost = "localhost"
-	}
-	if c.EndpointTimeoutAction == "" {
-		c.EndpointTimeoutAction = "fault"
+		c = p
 	}
 	return c
 }
 
-// applyEndpoint overwrites the production and sandbox endpoint URL and timeout
-// in the API definition with the environment's values.
-func applyEndpoint(spec map[string]any, c envConfig) {
-	ec, _ := spec["endpointConfig"].(map[string]any)
-	if ec == nil {
-		ec = map[string]any{"endpoint_type": "http"}
-		spec["endpointConfig"] = ec
+func (c config) get(key string) string {
+	if v := os.Getenv(envKey(key)); v != "" {
+		return v
 	}
-	for _, k := range []string{"production_endpoints", "sandbox_endpoints"} {
-		ep, _ := ec[k].(map[string]any)
-		if ep == nil {
-			ep = map[string]any{}
-			ec[k] = ep
-		}
-		if c.BackendURL != "" {
-			ep["url"] = c.BackendURL
-		}
-		if c.EndpointTimeoutMs > 0 {
-			cfg, _ := ep["config"].(map[string]any)
-			if cfg == nil {
-				cfg = map[string]any{}
-				ep["config"] = cfg
-			}
-			// Rendered by API Manager as <timeout><duration/><responseAction/></timeout>.
-			cfg["actionDuration"] = strconv.Itoa(c.EndpointTimeoutMs)
-			cfg["actionSelect"] = c.EndpointTimeoutAction
-		}
+	if v := c[key]; v != "" {
+		return v
 	}
+	return defaults[key]
+}
+
+var placeholder = regexp.MustCompile(`\$\{([A-Za-z0-9_.-]+)\}`)
+
+// render replaces every ${key} in the template with its resolved value
+// (JSON-escaped, since placeholders sit inside JSON strings). It returns the
+// keys it used and fails listing every placeholder that has no value.
+func render(tmpl []byte, c config) ([]byte, map[string]string, error) {
+	used := map[string]string{}
+	var missing []string
+	out := placeholder.ReplaceAllFunc(tmpl, func(m []byte) []byte {
+		key := string(placeholder.FindSubmatch(m)[1])
+		v := c.get(key)
+		if v == "" {
+			missing = append(missing, key)
+			return m
+		}
+		used[key] = v
+		esc, _ := json.Marshal(v)
+		return esc[1 : len(esc)-1]
+	})
+	if len(missing) > 0 {
+		return nil, nil, fmt.Errorf("no value for placeholder(s) %s: set them in the properties file or as %s",
+			strings.Join(missing, ", "), envKey(missing[0]))
+	}
+	return out, used, nil
 }
 
 type authFn func(*http.Request)
@@ -201,15 +181,36 @@ func must(m map[string]any, _ int, err error) map[string]any {
 func main() {
 	log.SetFlags(0)
 	envName := flag.String("env", os.Getenv("APIM_ENV"), "environment name; loads <env-dir>/<env>.properties")
-	envDir := flag.String("env-dir", "env", "directory holding per-environment config files")
-	apiFile := flag.String("api", env("API_FILE", "api/hello-api.json"), "API definition file")
+	envDir := flag.String("env-dir", "env", "directory holding per-environment properties files")
+	apiFile := flag.String("api", env("API_FILE", "api/hello-api.json"), "API definition template")
 	flag.Parse()
 
 	cfg := loadConfig(*envName, *envDir)
 	user, pass := env("APIM_USER", "admin"), env("APIM_PASS", "admin")
-	base := cfg.ApimURL
-	log.Printf("[0] env=%q apim=%s backend=%s timeout=%dms(%s)",
-		*envName, base, cfg.BackendURL, cfg.EndpointTimeoutMs, cfg.EndpointTimeoutAction)
+	base := strings.TrimRight(cfg.get("apim.url"), "/")
+
+	// 0. Render the API definition template for this environment
+	tmpl, err := os.ReadFile(*apiFile)
+	if err != nil {
+		log.Fatal(err)
+	}
+	rendered, used, err := render(tmpl, cfg)
+	if err != nil {
+		log.Fatalf("%s: %v", *apiFile, err)
+	}
+	var spec map[string]any
+	if err := json.Unmarshal(rendered, &spec); err != nil {
+		log.Fatalf("%s after substitution: %v", *apiFile, err)
+	}
+	log.Printf("[0] env=%q apim=%s", *envName, base)
+	keys := make([]string, 0, len(used))
+	for k := range used {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		log.Printf("    ${%s} -> %s", k, used[k])
+	}
 
 	basic := func(r *http.Request) { r.SetBasicAuth(user, pass) }
 
@@ -237,18 +238,9 @@ func main() {
 	}
 	log.Println("[3] publisher endpoint:", pub)
 
-	// 4. Load the API definition and apply the environment's endpoint settings
-	raw, err := os.ReadFile(*apiFile)
-	if err != nil {
-		log.Fatal(err)
-	}
-	var spec map[string]any
-	if err := json.Unmarshal(raw, &spec); err != nil {
-		log.Fatal(err)
-	}
-	applyEndpoint(spec, cfg)
+	// 4. 3.2.x publishes to gateway environments named on the API itself
 	if !v4 {
-		gw := cfg.GatewayEnvironment
+		gw := cfg.get("gateway.environment")
 		if gw == "" {
 			gw = "Production and Sandbox"
 		}
@@ -296,7 +288,7 @@ func main() {
 	log.Printf("done: %s %s -> context %s", spec["name"], spec["version"], spec["context"])
 }
 
-func deployV4(pub, apiID string, cfg envConfig, bearer authFn) {
+func deployV4(pub, apiID string, cfg config, bearer authFn) {
 	revs := asList(must(call("GET", pub+"/apis/"+apiID+"/revisions", nil, "", bearer))["list"])
 	if len(revs) >= maxRevs {
 		// Delete the oldest undeployed revision to stay under the revision limit.
@@ -310,11 +302,11 @@ func deployV4(pub, apiID string, cfg envConfig, bearer authFn) {
 	}
 	desc, _ := json.Marshal(map[string]string{"description": "CI " + os.Getenv("GITHUB_SHA")})
 	rev := must(call("POST", pub+"/apis/"+apiID+"/revisions", desc, "application/json", bearer))["id"].(string)
-	gw := cfg.GatewayEnvironment
+	gw := cfg.get("gateway.environment")
 	if gw == "" {
 		gw = "Default"
 	}
-	dep, _ := json.Marshal([]map[string]any{{"name": gw, "vhost": cfg.GatewayVhost, "displayOnDevportal": true}})
+	dep, _ := json.Marshal([]map[string]any{{"name": gw, "vhost": cfg.get("gateway.vhost"), "displayOnDevportal": true}})
 	must(call("POST", pub+"/apis/"+apiID+"/deploy-revision?revisionId="+rev, dep, "application/json", bearer))
 	log.Println("[6] deployed revision", rev, "to", gw)
 }

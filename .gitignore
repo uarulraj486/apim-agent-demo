@@ -1,2 +1,4 @@
 bin/
 backend.log
+results/*.log
+.DS_Store

@@ -6,15 +6,25 @@
   "policies": ["Unlimited"],
   "endpointConfig": {
     "endpoint_type": "http",
-    "production_endpoints": { "url": "http://localhost:8080" },
-    "sandbox_endpoints": { "url": "http://localhost:8080" }
+    "production_endpoints": {
+      "url": "${production.endpoint.url}",
+      "config": {
+        "actionDuration": "${production.endpoint.timeout.ms}",
+        "actionSelect": "${production.endpoint.timeout.action}"
+      }
+    },
+    "sandbox_endpoints": {
+      "url": "${sandbox.endpoint.url}",
+      "config": {
+        "actionDuration": "${sandbox.endpoint.timeout.ms}",
+        "actionSelect": "${sandbox.endpoint.timeout.action}"
+      }
+    }
   },
   "operations": [
-    {
-      "target": "/greet",
-      "verb": "GET",
-      "authType": "Application & Application User",
-      "throttlingPolicy": "Unlimited"
-    }
+    { "target": "/greet", "verb": "GET", "authType": "Application & Application User", "throttlingPolicy": "Unlimited" },
+    { "target": "/health", "verb": "GET", "authType": "Application & Application User", "throttlingPolicy": "Unlimited" },
+    { "target": "/echo", "verb": "POST", "authType": "Application & Application User", "throttlingPolicy": "Unlimited" },
+    { "target": "/status", "verb": "GET", "authType": "Application & Application User", "throttlingPolicy": "Unlimited" }
   ]
 }
