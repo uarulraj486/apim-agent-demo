@@ -51,7 +51,7 @@ CS=$(echo "$KEYS" | json 'd["consumerSecret"]')
 
 TOKEN=$(curl -sfk -u "$CK:$CS" -d 'grant_type=client_credentials' "$APIM_URL/oauth2/token" | json 'd["access_token"]')
 
-# 3.2.x context excludes the version; 4.x context already includes it.
+# The DevPortal context usually already includes the version (/hello/1.0.0); add it if not.
 URL="$GW_URL$CONTEXT/greet?name=Dev"
 [[ "$CONTEXT" == *"$VERSION"* ]] || URL="$GW_URL$CONTEXT/$VERSION/greet?name=Dev"
 echo "GET $URL"
