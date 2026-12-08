@@ -1,0 +1,52 @@
+name: deploy-env
+
+# Deploys the API to one environment using env/<environment>.properties.
+# Credentials come from the GitHub Environment's secrets (APIM_USER, APIM_PASS).
+# Optional GitHub Environment variables override the properties file for a
+# one-off change: APIM_URL, BACKEND_URL, ENDPOINT_TIMEOUT_MS.
+on:
+  workflow_call:
+    inputs:
+      environment:
+        type: string
+        required: true
+      start-local-backend:
+        type: boolean
+        default: false
+
+jobs:
+  deploy:
+    # The runner must reach this environment's API Manager. Use a label such as
+    # [self-hosted, test] to pin each environment to a runner inside its network.
+    runs-on: self-hosted
+    environment: ${{ inputs.environment }}
+    env:
+      APIM_ENV: ${{ inputs.environment }}
+      APIM_USER: ${{ secrets.APIM_USER }}
+      APIM_PASS: ${{ secrets.APIM_PASS }}
+      APIM_URL: ${{ vars.APIM_URL }}
+      BACKEND_URL: ${{ vars.BACKEND_URL }}
+      ENDPOINT_TIMEOUT_MS: ${{ vars.ENDPOINT_TIMEOUT_MS }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: bin
+          path: bin/
+      - run: chmod +x bin/*
+
+      - name: Show settings being deployed
+        run: grep -vE '^\s*(#|!|$)' "env/$APIM_ENV.properties"
+
+      - name: Start local backend
+        if: inputs.start-local-backend
+        run: |
+          pkill -f bin/hello-backend || true
+          RUNNER_TRACKING_ID="" PORT=8080 nohup ./bin/hello-backend > backend.log 2>&1 &
+          for i in 1 2 3 4 5; do curl -sf http://localhost:8080/greet && break; sleep 1; done
+
+      - name: Create/update, deploy and publish API
+        run: ./bin/apim-agent -env "$APIM_ENV"
+
+      - name: Smoke test through the gateway
+        run: ./scripts/verify.sh

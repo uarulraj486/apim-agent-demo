@@ -6,6 +6,8 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"strconv"
+	"time"
 )
 
 func main() {
@@ -19,6 +21,10 @@ func main() {
 }
 
 func greet(w http.ResponseWriter, r *http.Request) {
+	// delayMs simulates a slow backend, for testing the gateway endpoint timeout.
+	if d, err := strconv.Atoi(r.URL.Query().Get("delayMs")); err == nil && d > 0 {
+		time.Sleep(time.Duration(d) * time.Millisecond)
+	}
 	name := r.URL.Query().Get("name")
 	if name == "" {
 		name = "World"

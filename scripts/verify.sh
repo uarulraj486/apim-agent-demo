@@ -3,6 +3,12 @@
 # get an access token and call the API through the gateway.
 set -euo pipefail
 
+# With APIM_ENV=<dev|test|qa>, hosts come from env/<APIM_ENV>.properties.
+prop() { sed -nE "s/^[[:space:]]*$1[[:space:]]*[=:][[:space:]]*(.*)$/\1/p" "env/$APIM_ENV.properties" | head -1; }
+if [ -n "${APIM_ENV:-}" ]; then
+  APIM_URL=${APIM_URL:-$(prop apim.url)}
+  GW_URL=${GW_URL:-$(prop gateway.url)}
+fi
 APIM_URL=${APIM_URL:-https://localhost:9453}
 GW_URL=${GW_URL:-https://localhost:8253}
 APIM_USER=${APIM_USER:-admin}
@@ -55,4 +61,4 @@ TOKEN=$(curl -sfk -u "$CK:$CS" -d 'grant_type=client_credentials' "$APIM_URL/oau
 URL="$GW_URL$CONTEXT/greet?name=Dev"
 [[ "$CONTEXT" == *"$VERSION"* ]] || URL="$GW_URL$CONTEXT/$VERSION/greet?name=Dev"
 echo "GET $URL"
-curl -sk -w '\nHTTP %{http_code}\n' -H "Authorization: Bearer $TOKEN" "$URL"
+curl -sk -w '\nHTTP %{http_code} in %{time_total}s\n' -H "Authorization: Bearer $TOKEN" "$URL${DELAY_MS:+&delayMs=$DELAY_MS}"

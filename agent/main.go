@@ -1,5 +1,10 @@
 // Command apim-agent creates (or updates), deploys and publishes an API in a
-// local WSO2 API Manager through its Publisher REST API.
+// WSO2 API Manager through its Publisher REST API.
+//
+// Per-environment settings come from env/<name>.properties (selected with -env
+// or APIM_ENV) and can be overridden by environment variables, so the same API
+// definition is promoted dev -> test -> qa with only host, backend endpoint and
+// endpoint timeout changing.
 //
 // It detects the product line:
 //   - 4.x  (Publisher v4): create/update -> revision -> deploy-revision -> publish
@@ -12,34 +17,140 @@ import (
 	"bytes"
 	"crypto/tls"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 )
 
-var (
-	base       = env("APIM_URL", "https://localhost:9443")
-	user       = env("APIM_USER", "admin")
-	pass       = env("APIM_PASS", "admin")
-	apiFile    = env("API_FILE", "api/hello-api.json")
-	gwEnv      = env("APIM_GATEWAY_ENV", "")
-	gwVhost    = env("APIM_GATEWAY_VHOST", "localhost")
-	maxRevs    = 5
-	httpClient = &http.Client{Transport: &http.Transport{
-		// Local API Manager packs ship a self-signed cert. Use a truststore beyond local dev.
-		TLSClientConfig: &tls.Config{InsecureSkipVerify: os.Getenv("APIM_TLS_VERIFY") != "true"},
-	}}
-)
+// envConfig holds the settings from env/<name>.properties. Empty fields fall back to defaults.
+type envConfig struct {
+	ApimURL               string // apim.url
+	GatewayURL            string // gateway.url
+	GatewayEnvironment    string // gateway.environment
+	GatewayVhost          string // gateway.vhost
+	BackendURL            string // backend.url
+	EndpointTimeoutMs     int    // endpoint.timeout.ms
+	EndpointTimeoutAction string // endpoint.timeout.action
+}
+
+// readProperties parses a Java-style .properties file: key=value or key:value
+// lines, with # and ! comments.
+func readProperties(path string) (map[string]string, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	props := map[string]string{}
+	for i, line := range strings.Split(string(raw), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || line[0] == '#' || line[0] == '!' {
+			continue
+		}
+		sep := strings.IndexAny(line, "=:")
+		if sep < 0 {
+			return nil, fmt.Errorf("%s:%d: expected key=value", path, i+1)
+		}
+		props[strings.TrimSpace(line[:sep])] = strings.TrimSpace(line[sep+1:])
+	}
+	return props, nil
+}
+
+const maxRevs = 5
+
+var httpClient = &http.Client{Transport: &http.Transport{
+	// Local API Manager packs ship a self-signed cert. Set APIM_TLS_VERIFY=true for real certs.
+	TLSClientConfig: &tls.Config{InsecureSkipVerify: os.Getenv("APIM_TLS_VERIFY") != "true"},
+}}
 
 func env(k, def string) string {
 	if v := os.Getenv(k); v != "" {
 		return v
 	}
 	return def
+}
+
+// loadConfig reads env/<name>.properties (if an environment is selected) and
+// applies environment-variable overrides on top.
+func loadConfig(name, dir string) envConfig {
+	var c envConfig
+	if name != "" {
+		p, err := readProperties(filepath.Join(dir, name+".properties"))
+		if err != nil {
+			log.Fatalf("environment %q: %v", name, err)
+		}
+		c = envConfig{
+			ApimURL:               p["apim.url"],
+			GatewayURL:            p["gateway.url"],
+			GatewayEnvironment:    p["gateway.environment"],
+			GatewayVhost:          p["gateway.vhost"],
+			BackendURL:            p["backend.url"],
+			EndpointTimeoutAction: p["endpoint.timeout.action"],
+		}
+		if v := p["endpoint.timeout.ms"]; v != "" {
+			if c.EndpointTimeoutMs, err = strconv.Atoi(v); err != nil {
+				log.Fatalf("environment %q: endpoint.timeout.ms: %v", name, err)
+			}
+		}
+	}
+	c.ApimURL = strings.TrimRight(env("APIM_URL", c.ApimURL), "/")
+	c.GatewayEnvironment = env("APIM_GATEWAY_ENV", c.GatewayEnvironment)
+	c.GatewayVhost = env("APIM_GATEWAY_VHOST", c.GatewayVhost)
+	c.BackendURL = env("BACKEND_URL", c.BackendURL)
+	c.EndpointTimeoutAction = env("ENDPOINT_TIMEOUT_ACTION", c.EndpointTimeoutAction)
+	if v := os.Getenv("ENDPOINT_TIMEOUT_MS"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			log.Fatalf("ENDPOINT_TIMEOUT_MS: %v", err)
+		}
+		c.EndpointTimeoutMs = n
+	}
+	if c.ApimURL == "" {
+		c.ApimURL = "https://localhost:9443"
+	}
+	if c.GatewayVhost == "" {
+		c.GatewayVhost = "localhost"
+	}
+	if c.EndpointTimeoutAction == "" {
+		c.EndpointTimeoutAction = "fault"
+	}
+	return c
+}
+
+// applyEndpoint overwrites the production and sandbox endpoint URL and timeout
+// in the API definition with the environment's values.
+func applyEndpoint(spec map[string]any, c envConfig) {
+	ec, _ := spec["endpointConfig"].(map[string]any)
+	if ec == nil {
+		ec = map[string]any{"endpoint_type": "http"}
+		spec["endpointConfig"] = ec
+	}
+	for _, k := range []string{"production_endpoints", "sandbox_endpoints"} {
+		ep, _ := ec[k].(map[string]any)
+		if ep == nil {
+			ep = map[string]any{}
+			ec[k] = ep
+		}
+		if c.BackendURL != "" {
+			ep["url"] = c.BackendURL
+		}
+		if c.EndpointTimeoutMs > 0 {
+			cfg, _ := ep["config"].(map[string]any)
+			if cfg == nil {
+				cfg = map[string]any{}
+				ep["config"] = cfg
+			}
+			// Rendered by API Manager as <timeout><duration/><responseAction/></timeout>.
+			cfg["actionDuration"] = strconv.Itoa(c.EndpointTimeoutMs)
+			cfg["actionSelect"] = c.EndpointTimeoutAction
+		}
+	}
 }
 
 type authFn func(*http.Request)
@@ -89,6 +200,17 @@ func must(m map[string]any, _ int, err error) map[string]any {
 
 func main() {
 	log.SetFlags(0)
+	envName := flag.String("env", os.Getenv("APIM_ENV"), "environment name; loads <env-dir>/<env>.properties")
+	envDir := flag.String("env-dir", "env", "directory holding per-environment config files")
+	apiFile := flag.String("api", env("API_FILE", "api/hello-api.json"), "API definition file")
+	flag.Parse()
+
+	cfg := loadConfig(*envName, *envDir)
+	user, pass := env("APIM_USER", "admin"), env("APIM_PASS", "admin")
+	base := cfg.ApimURL
+	log.Printf("[0] env=%q apim=%s backend=%s timeout=%dms(%s)",
+		*envName, base, cfg.BackendURL, cfg.EndpointTimeoutMs, cfg.EndpointTimeoutAction)
+
 	basic := func(r *http.Request) { r.SetBasicAuth(user, pass) }
 
 	// 1. Dynamic client registration
@@ -115,8 +237,8 @@ func main() {
 	}
 	log.Println("[3] publisher endpoint:", pub)
 
-	// 4. Load the API definition
-	raw, err := os.ReadFile(apiFile)
+	// 4. Load the API definition and apply the environment's endpoint settings
+	raw, err := os.ReadFile(*apiFile)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -124,12 +246,13 @@ func main() {
 	if err := json.Unmarshal(raw, &spec); err != nil {
 		log.Fatal(err)
 	}
+	applyEndpoint(spec, cfg)
 	if !v4 {
-		env := gwEnv
-		if env == "" {
-			env = "Production and Sandbox"
+		gw := cfg.GatewayEnvironment
+		if gw == "" {
+			gw = "Production and Sandbox"
 		}
-		spec["gatewayEnvironments"] = []string{env}
+		spec["gatewayEnvironments"] = []string{gw}
 	}
 
 	// 5. Create or update
@@ -159,7 +282,7 @@ func main() {
 
 	// 6. Deploy (4.x only; 3.2.x deploys on publish / update of a published API)
 	if v4 {
-		deployV4(pub, apiID, bearer)
+		deployV4(pub, apiID, cfg, bearer)
 	}
 
 	// 7. Publish (no-op if already published)
@@ -173,7 +296,7 @@ func main() {
 	log.Printf("done: %s %s -> context %s", spec["name"], spec["version"], spec["context"])
 }
 
-func deployV4(pub, apiID string, bearer authFn) {
+func deployV4(pub, apiID string, cfg envConfig, bearer authFn) {
 	revs := asList(must(call("GET", pub+"/apis/"+apiID+"/revisions", nil, "", bearer))["list"])
 	if len(revs) >= maxRevs {
 		// Delete the oldest undeployed revision to stay under the revision limit.
@@ -187,20 +310,16 @@ func deployV4(pub, apiID string, bearer authFn) {
 	}
 	desc, _ := json.Marshal(map[string]string{"description": "CI " + os.Getenv("GITHUB_SHA")})
 	rev := must(call("POST", pub+"/apis/"+apiID+"/revisions", desc, "application/json", bearer))["id"].(string)
-	env := gwEnv
-	if env == "" {
-		env = "Default"
+	gw := cfg.GatewayEnvironment
+	if gw == "" {
+		gw = "Default"
 	}
-	dep, _ := json.Marshal([]map[string]any{{"name": env, "vhost": gwVhost, "displayOnDevportal": true}})
+	dep, _ := json.Marshal([]map[string]any{{"name": gw, "vhost": cfg.GatewayVhost, "displayOnDevportal": true}})
 	must(call("POST", pub+"/apis/"+apiID+"/deploy-revision?revisionId="+rev, dep, "application/json", bearer))
-	log.Println("[6] deployed revision", rev, "to", env)
+	log.Println("[6] deployed revision", rev, "to", gw)
 }
 
 func asList(v any) []any {
 	l, _ := v.([]any)
 	return l
-}
-
-func init() {
-	base = strings.TrimRight(base, "/")
 }

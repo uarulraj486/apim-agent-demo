@@ -1,34 +1,46 @@
-name: build-and-deploy-api
+name: build-and-promote-api
+
+# Any push to main (code, api/hello-api.json or env/*.properties) builds once
+# and promotes the same binaries dev -> test -> qa. Test and QA wait for
+# approval if required reviewers are set on those GitHub Environments.
 on:
   push:
     branches: [main]
   workflow_dispatch:
 
 jobs:
-  deploy:
-    # Self-hosted runner on the machine running API Manager (GitHub cloud runners can't reach localhost).
+  build:
     runs-on: self-hosted
-    env:
-      APIM_URL: ${{ vars.APIM_URL || 'https://localhost:9453' }}
-      BACKEND_PORT: '8080'
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-
       - name: Test and build
         run: make test build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin
+          path: bin/
 
-      - name: Start backend
-        run: |
-          pkill -f bin/hello-backend || true
-          RUNNER_TRACKING_ID="" PORT=$BACKEND_PORT nohup ./bin/hello-backend > backend.log 2>&1 &
-          for i in 1 2 3 4 5; do curl -sf "http://localhost:$BACKEND_PORT/greet" && break; sleep 1; done
+  dev:
+    needs: build
+    uses: ./.github/workflows/deploy-env.yml
+    with:
+      environment: dev
+      start-local-backend: true
+    secrets: inherit
 
-      - name: Create, deploy and publish API
-        env:
-          APIM_USER: ${{ secrets.APIM_USER }}
-          APIM_PASS: ${{ secrets.APIM_PASS }}
-        run: ./bin/apim-agent
+  test:
+    needs: dev
+    uses: ./.github/workflows/deploy-env.yml
+    with:
+      environment: test
+    secrets: inherit
+
+  qa:
+    needs: test
+    uses: ./.github/workflows/deploy-env.yml
+    with:
+      environment: qa
+    secrets: inherit
